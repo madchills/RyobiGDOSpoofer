@@ -1,0 +1,16 @@
+{
+  "name": "ryobi-local-server",
+  "version": "1.0.0",
+  "description": "Local TiwiConnect spoof server for Ryobi GD201",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "LOG_LEVEL=debug node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.17.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
