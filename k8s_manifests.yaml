@@ -1,0 +1,208 @@
+---
+# ── Namespace ────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ryobi
+
+---
+# ── Secret: API token for REST calls from Hubitat ────────────────────────────
+# Generate with:  openssl rand -hex 24
+# kubectl -n ryobi create secret generic ryobi-secrets \
+#   --from-literal=api-token=YOUR_TOKEN_HERE \
+#   --from-literal=fake-api-key=ryobilocl
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ryobi-secrets
+  namespace: ryobi
+type: Opaque
+stringData:
+  api-token: "CHANGE_ME_STRONG_RANDOM_TOKEN"
+  fake-api-key: "ryobilocl"
+
+---
+# ── ConfigMap: tunables ───────────────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ryobi-config
+  namespace: ryobi
+data:
+  PORT_HTTP:  "80"
+  PORT_HTTPS: "443"
+  LOG_LEVEL:  "info"
+  # TLS cert paths — populated from the cert-manager Certificate below
+  TLS_CERT_PATH: "/certs/tls.crt"
+  TLS_KEY_PATH:  "/certs/tls.key"
+
+---
+# ── Deployment ────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ryobi-server
+  namespace: ryobi
+  labels:
+    app: ryobi-server
+spec:
+  replicas: 1          # keep at 1 — in-memory state, not replicated
+  selector:
+    matchLabels:
+      app: ryobi-server
+  template:
+    metadata:
+      labels:
+        app: ryobi-server
+    spec:
+      containers:
+        - name: ryobi-server
+          # Replace with your registry/image after building
+          image: YOUR_REGISTRY/ryobi-local-server:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+            - name: https
+              containerPort: 443
+              protocol: TCP
+          env:
+            - name: API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ryobi-secrets
+                  key: api-token
+            - name: FAKE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ryobi-secrets
+                  key: fake-api-key
+          envFrom:
+            - configMapRef:
+                name: ryobi-config
+          volumeMounts:
+            - name: tls-certs
+              mountPath: /certs
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu:    "50m"
+            limits:
+              memory: "128Mi"
+              cpu:    "200m"
+          securityContext:
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: tls-certs
+          secret:
+            # Created by cert-manager below, or supply your own manually
+            secretName: ryobi-tls
+      restartPolicy: Always
+
+---
+# ── Service: stable ClusterIP for ingress + internal calls ───────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: ryobi-server
+  namespace: ryobi
+  labels:
+    app: ryobi-server
+spec:
+  selector:
+    app: ryobi-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: 443
+      protocol: TCP
+  type: ClusterIP
+
+---
+# ── Service: LoadBalancer so the GDO (on your LAN) can reach this server ─────
+# The GDO is a Wi-Fi device on your home network.  It needs a fixed LAN IP.
+# Use MetalLB or your cluster's LB provider; set the IP to something static.
+#
+# If you don't have a LoadBalancer, use NodePort instead and point your
+# DNS override at the node IP + nodePort.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ryobi-server-lb
+  namespace: ryobi
+  labels:
+    app: ryobi-server
+  annotations:
+    # MetalLB: pin a specific LAN address (recommended)
+    metallb.universe.tf/loadBalancerIPs: "192.168.1.50"   # ← CHANGE to free LAN IP
+spec:
+  selector:
+    app: ryobi-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: 443
+      protocol: TCP
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+
+---
+# ── cert-manager: self-signed cert for tti.tiwiconnect.com ───────────────────
+# Prerequisites:
+#   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
+#
+# This issues a cert that the server presents to the GDO.
+# The GDO will only accept it if it doesn't do strict CA validation
+# (likely for older embedded firmware).  If the GDO rejects the cert,
+# see README for the mitmproxy TLS-interception alternative.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ryobi-selfsigned
+spec:
+  selfSigned: {}
+
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ryobi-tls
+  namespace: ryobi
+spec:
+  secretName: ryobi-tls
+  issuerRef:
+    name: ryobi-selfsigned
+    kind: ClusterIssuer
+  commonName: tti.tiwiconnect.com
+  dnsNames:
+    - tti.tiwiconnect.com
+    - "*.tiwiconnect.com"
+  duration: 87600h    # 10 years — avoids expiry headaches
+  renewBefore: 720h
+  privateKey:
+    algorithm: RSA
+    size: 2048
